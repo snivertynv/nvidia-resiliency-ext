@@ -65,6 +65,7 @@ from nvidia_resiliency_ext.shared_utils import semconv, telemetry
 from ..utils import _disable_gc
 from . import _metadata_pickler
 from ._metadata_template import MetadataTemplate
+from ._packed_file import packed_opener
 from .core import PersistentAsyncCaller
 
 if TYPE_CHECKING:
@@ -205,6 +206,11 @@ class FileSystemWriterAsync(FileSystemWriter):
     Currently, it is assumed that a separate writer is created for each ckpt save
     (intermediate state is stored as writer attributes).
 
+    For POSIX shards, ``io_mode="packed"`` combines small records in a reusable buffer.
+    ``io_mode="direct"`` uses aligned O_DIRECT writes with bounded concurrency. The
+    default leaves the regular file opener unchanged. ``io_chunk_size`` is in bytes
+    (default 8 MiB). ``io_depth`` is per open shard (packed 1, direct 4).
+
     With ``use_msc=True``, ``msc_writer_options`` (a picklable
     ``multistorageclient.StreamingWriterOptions``) is passed to ``msc.open`` for every shard, so
     shards stream through a bounded multipart upload instead of being buffered whole. The MSC
@@ -242,6 +248,9 @@ class FileSystemWriterAsync(FileSystemWriter):
         use_cached_data_structure: bool = False,
         use_cpu_shm_for_gpu_tensors: bool = False,
         msc_writer_options: Optional["StreamingWriterOptions"] = None,
+        io_mode: str = "default",
+        io_chunk_size: int = 8 << 20,
+        io_depth: Optional[int] = None,
         **kwargs,
     ):
         if msc_writer_options is not None:
@@ -257,7 +266,16 @@ class FileSystemWriterAsync(FileSystemWriter):
         self.checkpoint_dir = path
         self.use_msc = use_msc
         self.msc_writer_options = msc_writer_options
-        self.open_file = kwargs.pop("open_file", open)  # for overriding in tests
+        if io_mode == "default":
+            if io_depth is not None or io_chunk_size != 8 << 20:
+                raise ValueError("io_chunk_size and io_depth require packed or direct I/O")
+            self.open_file = kwargs.pop("open_file", open)
+        else:
+            if use_msc or "open_file" in kwargs:
+                raise ValueError(
+                    "Packed and direct I/O cannot be combined with use_msc or open_file"
+                )
+            self.open_file = packed_opener(io_mode, io_chunk_size, io_depth)
 
         super().__init__(path, *args, **kwargs)
         if not self.single_file_per_rank:

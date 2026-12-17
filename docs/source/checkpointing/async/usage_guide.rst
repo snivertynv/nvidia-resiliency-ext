@@ -98,6 +98,52 @@ The following example shows how the routine can be used to synchronize the async
     async_impl.finalize_async_save(blocking=True)
 
 
+Packing checkpoint writes on POSIX filesystems
+---------------------------------------------------
+
+The default ``FileSystemWriterAsync`` uses ordinary file writes. To reduce the
+number of small writes, select ``io_mode="packed"``. To request page-cache
+bypass and overlap aligned writes within each shard, select ``io_mode="direct"``.
+These options change how the worker writes shard bytes. Tensor staging,
+serialization, checkpoint metadata and the reader stay the same.
+
+.. code-block:: python
+
+    from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import (
+        FileSystemWriterAsync,
+    )
+
+    writer = FileSystemWriterAsync(checkpoint_path, io_mode="packed")
+
+    # Alternatively, use up to four outstanding direct writes per shard.
+    writer = FileSystemWriterAsync(
+        checkpoint_path,
+        io_mode="direct",
+        io_chunk_size=8 * 1024 * 1024,
+        io_depth=4,
+    )
+
+``io_chunk_size`` is a positive multiple of the system page size and defaults
+to 8 MiB. Packed mode uses a single buffer per open shard. Direct mode uses
+``io_depth`` buffers per shard (default four). Depth one issues synchronous
+writes inside the async worker. Higher depths add up to ``io_depth`` threads
+per open shard. For example, two concurrent direct shards at the defaults
+require 64 MiB of packing buffers per rank in addition to the staged tensors.
+
+Each buffer can hold multiple records. Record offsets count logical bytes.
+Before the bucket fsync, the worker waits for outstanding writes and writes
+the remaining bytes. Direct mode zero-pads the last partial page, then
+truncates the file to the exact logical length. A short write or a failed
+request fails the save. There is no automatic retry with buffered I/O.
+
+Both modes require ``os.pwrite`` and are incompatible with ``use_msc=True``
+and custom ``open_file`` hooks. Direct mode additionally requires a filesystem
+that accepts ``O_DIRECT`` with page-aligned addresses, lengths and offsets.
+The filesystem controls actual page-cache behavior. Direct I/O does not
+guarantee CPU cache bypass. Measure training step time and save duration
+on the target filesystem before choosing a mode or increasing the depth.
+
+
 Using Multi-Storage Client with Async Checkpointing
 ---------------------------------------------------
 `nvidia_resiliency_ext` supports saving checkpoints to object stores like AWS S3, Azure Blob Storage, Google Cloud Storage, and more through the NVIDIA Multi-Storage Client (MSC) integration. 
