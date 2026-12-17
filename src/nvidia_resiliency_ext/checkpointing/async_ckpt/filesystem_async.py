@@ -65,7 +65,7 @@ from nvidia_resiliency_ext.shared_utils import semconv, telemetry
 from ..utils import _disable_gc
 from . import _metadata_pickler
 from ._metadata_template import MetadataTemplate
-from ._packed_file import packed_opener
+from ._packed_file import packed_opener, tensor_record
 from .core import PersistentAsyncCaller
 
 if TYPE_CHECKING:
@@ -208,7 +208,9 @@ class FileSystemWriterAsync(FileSystemWriter):
 
     For POSIX shards, ``io_mode="packed"`` combines small records in a reusable buffer.
     ``io_mode="direct"`` uses aligned O_DIRECT writes with bounded concurrency. The
-    default leaves the regular file opener unchanged. ``io_chunk_size`` is in bytes
+    experimental ``io_mode="direct_zero_copy"`` can write staged tensor pages with
+    pwritev. Keep the CPU snapshot immutable through completion. The default
+    leaves the regular file opener unchanged. ``io_chunk_size`` is in bytes
     (default 8 MiB). ``io_depth`` is per open shard (packed 1, direct 4).
 
     With ``use_msc=True``, ``msc_writer_options`` (a picklable
@@ -843,9 +845,9 @@ class FileSystemWriterAsync(FileSystemWriter):
 
             for write_item, tensor in tensor_data:
                 assert tensor.is_cpu
-                local_results.append(
-                    write_fn(stream, tensor, write_item, storage_key, **extra_kwargs)
-                )
+                record = tensor_record(stream, tensor)
+                result = write_fn(record or stream, tensor, write_item, storage_key, **extra_kwargs)
+                local_results.append(record.finish(result) if record is not None else result)
 
             if use_fsync:
                 if use_msc:

@@ -136,12 +136,46 @@ the remaining bytes. Direct mode zero-pads the last partial page, then
 truncates the file to the exact logical length. A short write or a failed
 request fails the save. There is no automatic retry with buffered I/O.
 
-Both modes require ``os.pwrite`` and are incompatible with ``use_msc=True``
+All packed and direct modes require ``os.pwrite`` and are incompatible with ``use_msc=True``
 and custom ``open_file`` hooks. Direct mode additionally requires a filesystem
 that accepts ``O_DIRECT`` with page-aligned addresses, lengths and offsets.
 The filesystem controls actual page-cache behavior. Direct I/O does not
 guarantee CPU cache bypass. Measure training step time and save duration
 on the target filesystem before choosing a mode or increasing the depth.
+
+
+Writing staged tensor pages directly
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Select ``io_mode="direct_zero_copy"`` to avoid copying eligible CPU tensor
+pages into the packing buffer. This experimental mode requires the same
+filesystem support as direct mode, plus ``os.pwritev`` and support for
+page-aligned vectored direct writes.
+
+.. code-block:: python
+
+    writer = FileSystemWriterAsync(
+        checkpoint_path, io_mode="direct_zero_copy", io_depth=4,
+    )
+
+Keep staged CPU tensors immutable until the save finishes. The writer retains
+references to the original storage while writes are outstanding. Staging from
+GPU to CPU, PyTorch serialization and any configured checksum calculation
+still run. The optimization only removes the extra userspace packing copy.
+
+When the serializer exposes a contiguous staged tensor of at least 1 MiB in
+one matching buffer, the worker combines its aligned pages with packed ZIP
+headers, trailers and unaligned edges. A gap of less than one system page can
+precede a tensor archive. DCP metadata points past that gap so the archive
+remains readable with the standard PyTorch reader. Use DCP offsets to locate
+records rather than adding their sizes. The final partial page is trimmed.
+
+Small tensors, non-contiguous tensors and records without a matching view
+within the first 64 KiB of headers use the packed direct path. This can
+include transforms or PyTorch versions that materialize a separate buffer.
+The packing buffer and thread limits match direct mode. Unsupported or
+short vectored writes fail the save. Measure throughput, step time and
+checkpoint size on the target filesystem before enabling this mode.
 
 
 Using Multi-Storage Client with Async Checkpointing
